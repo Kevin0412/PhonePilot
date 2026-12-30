@@ -13,7 +13,6 @@ authors = [{ name = "PhonePilot" }]
 keywords = ["android", "agent", "shizuku", "ocr", "automation", "llm"]
 
 # 运行时核心依赖。重型/可选的视觉与 OCR 引擎依赖按需安装（见 [project.optional-dependencies]）。
-visual = ["opencv-python>=4.8"]
 # 纯逻辑核心（types/signature/local_rules/safety/risk/budget）仅需标准库即可 import。
 dependencies = [
     "numpy>=1.24",

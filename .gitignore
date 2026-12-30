@@ -14,8 +14,9 @@ runs/
 captures/
 *.log
 
-# 密钥
+# 密钥与本机配置
 .env
+config.yaml
 
 # 模型缓存
 *.onnx
