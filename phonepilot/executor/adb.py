@@ -56,6 +56,8 @@ class AdbExecutor(Executor):
         self._orig_ime: Optional[str] = None     # 切换前的输入法，close() 时恢复
         self._orig_show_ime: Optional[str] = None  # show_ime_with_hard_keyboard 原值
         self._app_cache: Optional[dict[str, str]] = None  # 包名→app名 缓存
+        self._ui_dump_cooldown: dict[str, float] = {}     # 动态页面(秒表/相机) ui_dump 超时熔断
+        self._last_foreground: str = ""
 
     # ---- 底层 ---- #
     def _run(self, *args: str, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
@@ -153,7 +155,9 @@ class AdbExecutor(Executor):
             log.debug("foreground 查询失败: %s", exc)
             return ""
         m = _FOCUS_RE.search(out)
-        return m.group(1) if m else ""
+        fg = m.group(1) if m else ""
+        self._last_foreground = fg
+        return fg
 
     def _resolve_launch_activity(self, package: str) -> str:
         """解析 app 主启动 Activity（cmd package resolve-activity --brief）。失败返回空。
@@ -192,17 +196,25 @@ class AdbExecutor(Executor):
                 raise RuntimeError(f"启动 {package} 失败：{out.strip()[:120]}")
         # 轮询前台直到目标包真的到前台（最多 ~6s）：app 可能慢启动；华为「应用分身」会先弹出
         # 主/分身选择器(HwChooser，截图拍不到)，需在此期间选主应用后 app 才到前台。固定 sleep 会两头落空。
+        target_pkgs = {package}
+        if activity and "/" in activity:
+            target_pkgs.add(activity.split("/", 1)[0])
+        # 允许 com.google.android.deskclock -> com.android.deskclock 等系统别名匹配末段
+        tail = package.rsplit(".", 1)[-1].lower() if "." in package else package.lower()
         fg = ""
         handled_chooser = False
         for _ in range(12):
-            time.sleep(0.5)
+            time.sleep(0.4)
             fg = self.foreground()
             if any(k in fg for k in ("HwChooser", "ResolverActivity", "ChooserActivity")):
                 if not handled_chooser:
                     self._handle_twin_chooser()
                     handled_chooser = True
                 continue
-            if fg.split("/", 1)[0] == package or package in fg:
+            fg_pkg = fg.split("/", 1)[0]
+            if fg_pkg in target_pkgs or any(tp in fg for tp in target_pkgs) or (
+                len(tail) >= 4 and fg_pkg.lower().endswith("." + tail)
+            ):
                 return  # 目标 app 已到前台
         raise RuntimeError(f"launch {package} 后未到前台（当前={fg or '未知'}），可能包名错误")
 
@@ -248,9 +260,21 @@ class AdbExecutor(Executor):
             pass
 
     def ui_dump(self) -> str:
+        # 动态页面（秒表计时、实时相机预览、视频）会让 uiautomator dump 一直等不到 idle 直到超时。
+        # 这里将单次超时压缩到 3.0s，并对超时过的前台 Activity 做 30s 熔断，避免每帧卡死。
+        fg_key = self._last_foreground or "__unknown__"
+        now = time.monotonic()
+        until = self._ui_dump_cooldown.get(fg_key, 0.0)
+        if until > now:
+            log.debug("跳过 ui_dump（%s 处于动态页面熔断冷却中）", fg_key)
+            return ""
         try:
-            self._shell("uiautomator", "dump", "/sdcard/pp_ui.xml", timeout=12)
-            return self._shell("cat", "/sdcard/pp_ui.xml", timeout=8)
+            self._shell("uiautomator", "dump", "/sdcard/pp_ui.xml", timeout=3.0)
+            return self._shell("cat", "/sdcard/pp_ui.xml", timeout=3.0)
+        except subprocess.TimeoutExpired:
+            self._ui_dump_cooldown[fg_key] = now + 30.0
+            log.debug("uiautomator dump 超时（%s），30s 内跳过控件树", fg_key)
+            return ""
         except Exception as exc:  # noqa: BLE001 - 控件树拿不到就回退其它聚焦方式
             log.debug("uiautomator dump 失败：%s", exc)
             return ""

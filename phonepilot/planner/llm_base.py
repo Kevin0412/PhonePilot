@@ -8,13 +8,32 @@
 from __future__ import annotations
 
 import abc
+import base64
 import http.client
 import json
 import re
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlparse
 
+from .usage import UsageTracker
+
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def encode_image_jpeg_b64(image: Any, *, max_long_side: int = 768, quality: int = 75) -> str:
+    """把 BGR numpy 图像按长边上限缩放并编码为 base64 JPEG 字符串（懒加载 cv2）。"""
+    import cv2
+
+    h, w = image.shape[:2]
+    long_side = max(h, w)
+    work = image
+    if max_long_side > 0 and long_side > max_long_side:
+        scale = max_long_side / float(long_side)
+        work = cv2.resize(image, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", work, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        raise RuntimeError("截图 JPEG 编码失败")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
 def http_post_json(
@@ -112,9 +131,10 @@ def extract_json(raw: str) -> dict:
 
 
 class LLMClient(abc.ABC):
-    """文本 LLM：输入 system/user，返回解析后的 JSON dict。"""
+    """文本/多模态 LLM：输入 system/user（可选截图），返回解析后的 JSON dict。"""
 
     multimodal: bool = False  # 子类设为 True 表示 complete_json 支持 image 参数
+    usage_tracker: Optional[UsageTracker] = None
 
     @abc.abstractmethod
     def complete_json(
@@ -132,6 +152,8 @@ class LLMClient(abc.ABC):
 
 class VisionLLMClient(abc.ABC):
     """视觉多模态 LLM：输入 system/user + 截图，返回解析后的 JSON dict。"""
+
+    usage_tracker: Optional[UsageTracker] = None
 
     @abc.abstractmethod
     def decide_json(

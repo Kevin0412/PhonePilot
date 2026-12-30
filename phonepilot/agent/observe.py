@@ -54,6 +54,13 @@ def observe(
     # 页面签名只用文字/图标元素，保持稳定
     signature = page_signature(elements)
 
+    fg = ""
+    if with_foreground:
+        try:
+            fg = executor.foreground()
+        except Exception:  # noqa: BLE001
+            fg = ""
+
     # 控件树先于 CV：它给「带标签(content-desc/text)的精确控件」，是首选的「画框」源
     # （还能看到截图拍不到的系统浮层，如华为主/分身选择器）。与已有文字/图标不重叠才加入。
     if with_ui:
@@ -114,10 +121,4 @@ def observe(
         except Exception as exc:  # noqa: BLE001
             log.debug("VL 标注失败：%s", exc)
 
-    fg = ""
-    if with_foreground:
-        try:
-            fg = executor.foreground()
-        except Exception:  # noqa: BLE001
-            fg = ""
     return image, Observation(image_w=w, image_h=h, elements=elements, signature=signature, foreground=fg)

@@ -1,5 +1,8 @@
 # PhonePilot
 
+> **Android 原生版**　[手机直连通用视觉 API、Shizuku 执行和人工接管](android/README.md)
+> **实验入口**　[Qwen4 纯视觉模式与横竖屏测试](docs/visual/README.md) 支持本机推理、ADB 单步预览与确认执行。原有混合模式保持不变。
+
 实验性 Android 手机 agent 框架。用一句自然语言描述任务，框架在手机上**感知 → 决策 → 执行**地把它做完，高风险动作默认停下来等你确认。
 
 灵感来自抢票脚本 `bw_ticket_bot`：本地感知 + 本地状态机跑高频决策，LLM 只在「起始规划 / 卡住 / OCR 看不懂」时介入，绝不参与每帧决策。

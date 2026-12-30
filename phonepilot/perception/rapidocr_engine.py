@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from ..types import ScreenElement
@@ -19,6 +20,7 @@ class RapidOcrEngine(OcrEngine):
         *,
         min_score: float = 0.55,
         use_cuda: bool = False,
+        num_threads: int | None = None,
         primary_hsv_low: tuple[int, int, int] = (150, 55, 145),
         primary_hsv_high: tuple[int, int, int] = (179, 255, 255),
         primary_ratio: float = 0.28,
@@ -36,7 +38,12 @@ class RapidOcrEngine(OcrEngine):
             raise RuntimeError(
                 "RapidOcrEngine 需要 rapidocr_onnxruntime；请 `pip install -e \".[device]\"`"
             ) from exc
-        self._engine = RapidOCR()
+        # 高核 CPU 上 ONNX 默认开满线程会严重争抢（实测 32 核下 1267ms vs 4 线程 296ms）
+        threads = num_threads if num_threads is not None else min(4, max(1, os.cpu_count() or 4))
+        try:
+            self._engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+        except TypeError:
+            self._engine = RapidOCR()
 
     def read(self, image: Any, *, scale: float = 1.0) -> list[ScreenElement]:
         import cv2  # 懒加载

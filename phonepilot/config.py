@@ -31,7 +31,15 @@ DEFAULTS: dict[str, Any] = {
         "kind": "mock",
         "fast": {"thinking": False, "max_tokens": 160, "temperature": 0.0},
         "rich": {"thinking": True, "max_tokens": 512, "temperature": 0.0},
-        "deepseek": {"model": "deepseek-v4-flash", "base_url": "https://api.deepseek.com", "timeout": 30.0, "env_key": None},
+        "deepseek": {
+            "model": "deepseek-flash",
+            "base_url": "https://api.deepseek.com",
+            "timeout": 30.0,
+            "env_key": None,
+            "multimodal": True,
+            "image_max_side": 768,
+            "image_detail": "high",
+        },
         "claude": {
             "model": "claude-sonnet-4-5",
             "base_url": "https://api.anthropic.com",
@@ -51,7 +59,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "vision": {
         "enabled": False,
-        "provider": "mimo",   # mimo-v2.5 实测可定位控件；qwen/glm 需自备 key
+        "provider": "deepseek",  # deepseek-flash 原生多模态（~500ms）；也支持 mimo/qwen/glm/kimi
         "base_url": None,
         "model": None,
         "timeout": 30.0,
@@ -75,7 +83,7 @@ DEFAULTS: dict[str, Any] = {
     "loop": {
         "poll_interval": 0.3,
         "after_click_delay": 0.4,
-        "transition_timeout": 12.0,
+        "transition_timeout": 4.0,
         "transition_threshold": 0.025,
         "llm_max_age": 4.0,
         "vision_max_age": 6.0,

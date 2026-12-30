@@ -85,7 +85,7 @@ ACT_SYSTEM_PROMPT = """你是手机 GUI 自动化 agent。给你总任务、当�
   **app 已在前台时别再 launch**（重启只会停回同一页）：此时改用下面的「回退到主页」。
   启动失败说明包名错了，换个包名或 back 到桌面找
 - intent：命令直达系统页，填 intent（如 WLAN android.settings.WIFI_SETTINGS、蓝牙 android.settings.BLUETOOTH_SETTINGS）
-- tap：点元素，填 index 与 text（其原文）；或点无文字处，填 point=[x,y]（归一化）
+- tap：点元素，有明确文字标签时优先填 index 与 text（其原文）；若是**无文字的纯图标**（如网格线、闪光灯、暂停/播放按钮、开关等）或元素列表里没有对应文字，直接看截图填 `index: null, point: [x, y]`（归一化坐标 0~1），不要瞎猜匿名 `[控件]` 的 index。
 - long_press / scroll(direction=up|down) / swipe / back / home
 - text：输入文字，填 input="要输入的内容"。聊天输入框通常没有文字，框架会自动检测并聚焦底部输入栏（无需给坐标）；
   若自动聚焦失败，可在 text 里带 point=[x,y] 指向输入框。别去点聊天气泡(在消息列表区)当输入框。
@@ -115,7 +115,7 @@ ACT_SYSTEM_PROMPT = """你是手机 GUI 自动化 agent。给你总任务、当�
 6. 发消息/发送类任务：**必须确认已进入对方聊天界面(顶部是对方名字)、输入后真的点了「发送」才算完成**；
    只把文字打进搜索框/输入框、还没进聊天或还没发送，绝不能返回 done。输入名字后要点「搜索结果里的那个人」进入聊天，
    而不是停在搜索页。
-7. 其余情况任务完成才返回 done。
+7. **看图确认任务完成**：若当前截图已明确显示目标达成（例如秒表数字已非 0 且底部出现暂停 `||`/Reset/Lap 按钮、开关已打开、页面已出现目标网格线或搜索结果），立刻返回 `done`，绝不再重复点击以免把刚打开的状态又关掉。
 
 只输出一个 JSON，不要解释。示例：
 {"action":"tap","index":3,"text":"王信","point":null,"direction":"","input":"","risk":"low","reason":"简短原因"}

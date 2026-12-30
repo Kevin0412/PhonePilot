@@ -34,7 +34,7 @@ HANDOVER = 2
 class LoopConfig:
     poll_interval: float = 0.3
     after_click_delay: float = 0.4
-    transition_timeout: float = 12.0
+    transition_timeout: float = 4.0
     transition_threshold: float = 0.025
     llm_max_age: float = 4.0
     vision_max_age: float = 6.0
@@ -43,7 +43,7 @@ class LoopConfig:
 
 
 # --------------------------------------------------------------------------- #
-# 屏幕变化检测（移植参考项目）
+# 屏幕变化检测（移植参考项目 + 局部点击区变化增强）
 # --------------------------------------------------------------------------- #
 def screen_distance(a: Any, b: Any) -> float:
     """两帧的归一化灰度差均值（0~1）。形状不一致视为完全不同。"""
@@ -54,11 +54,60 @@ def screen_distance(a: Any, b: Any) -> float:
     return float(np.abs(a.astype(np.int16) - b.astype(np.int16)).mean()) / 255.0
 
 
-def wait_for_change(executor, baseline: Any, *, timeout: float, threshold: float, poll: float = 0.2) -> Optional[Any]:
+def _screen_changed(
+    baseline: Any,
+    cur: Any,
+    *,
+    threshold: float,
+    focus_point: Optional[tuple[int, int]] = None,
+) -> bool:
+    """判断两帧是否发生有效界面变化（全局均值 + 显著像素占比 + 点击点局部 ROI）。
+
+    纯全局均值 diff>=0.025 对顶部小图标高亮、暗色页秒表开始/暂停等局部变化过于迟钝，
+    会导致死等 transition_timeout 并误报「点击后无变化」。这里补充局部与显著像素判定。
+    """
+    if screen_distance(baseline, cur) >= threshold:
+        return True
+    try:
+        import numpy as np
+
+        if baseline is None or cur is None or baseline.shape != cur.shape:
+            return True
+        h, w = baseline.shape[:2]
+        if h < 64 or w < 64:
+            return False
+        diff = np.abs(baseline.astype(np.int16) - cur.astype(np.int16))
+        if diff.ndim == 3:
+            diff = diff.max(axis=2)
+        if float((diff >= 25).mean()) >= 0.008:
+            return True
+        if focus_point is not None:
+            fx, fy = int(focus_point[0]), int(focus_point[1])
+            r = 72
+            x1, x2 = max(0, fx - r), min(w, fx + r)
+            y1, y2 = max(0, fy - r), min(h, fy + r)
+            if x2 > x1 and y2 > y1:
+                roi = diff[y1:y2, x1:x2]
+                if float((roi >= 20).mean()) >= 0.02:
+                    return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def wait_for_change(
+    executor,
+    baseline: Any,
+    *,
+    timeout: float,
+    threshold: float,
+    poll: float = 0.2,
+    focus_point: Optional[tuple[int, int]] = None,
+) -> Optional[Any]:
     start = time.monotonic()
     while time.monotonic() - start < timeout:
         cur = executor.screencap()
-        if screen_distance(baseline, cur) >= threshold:
+        if _screen_changed(baseline, cur, threshold=threshold, focus_point=focus_point):
             return cur
         time.sleep(poll)
     return None
@@ -269,7 +318,10 @@ def run_agent(
             best = (a, "text-llm-fast")
 
         if stuck_frames >= 3 and budget.rich_ok():
-            if rich_store.start(f"{sig}|rich", lambda: planner.decide(obs, plan, plan.steps[step_idx], step_idx, mode="rich")):
+            if rich_store.start(
+                f"{sig}|rich",
+                lambda: planner.decide(obs, plan, plan.steps[step_idx], step_idx, mode="rich", image=image),
+            ):
                 budget.rich_calls += 1
             a = rich_store.get(f"{sig}|rich", loop.llm_max_age)
             if a is not None and a.kind != "wait":
@@ -388,6 +440,9 @@ def run_agent(
                     log.info("▶ 命令启动应用：%s", step.package)
                 budget.tick()
                 last_sig = ""
+                wait_for_change(
+                    executor, image, timeout=min(loop.transition_timeout, 3.0), threshold=loop.transition_threshold
+                )
                 time.sleep(loop.after_click_delay)
                 continue
             except Exception as e:  # noqa: BLE001 - 命令失败回退到点击
@@ -475,7 +530,12 @@ def run_agent(
         target_text = ""
         decision = Decision(action, source)
 
-        if action.uses_index:
+        # 若多模态 LLM 同时给了 point 与 index，且 index 指向匿名 [控件]，优先信视觉 point
+        use_index = action.uses_index
+        if use_index and action.point is not None and action.index is not None:
+            if 0 <= action.index < len(obs.elements) and (obs.elements[action.index].text or "").strip() in ("", "[控件]"):
+                use_index = False
+        if use_index:
             try:
                 target = validate_action(action, obs.elements, profile.forbidden_markers)
             except SafetyError as e:
@@ -535,7 +595,9 @@ def run_agent(
             continue
 
         # 8) 等待页面变化 / 无响应重试
-        changed = wait_for_change(executor, image, timeout=loop.transition_timeout, threshold=loop.transition_threshold)
+        changed = wait_for_change(
+            executor, image, timeout=loop.transition_timeout, threshold=loop.transition_threshold, focus_point=point
+        )
         if changed is None:
             no_change += 1
             if no_change > budget.max_no_change_retries:
@@ -650,7 +712,14 @@ def run_llm_agent(
         # 语义重复检测（两层）：
         # 1) 连续相同动作：tap:微信 x5 → 停
         # 2) 交替循环：tap:头像→back→tap:头像→back（最近8步只有≤2种动作）→ 停
-        action_key = f"{action.kind}:{action.text or ''}"
+        if action.text:
+            action_key = f"{action.kind}:{action.text}"
+        elif action.point:
+            action_key = f"{action.kind}:@{action.point[0]:.2f},{action.point[1]:.2f}"
+        elif action.index is not None:
+            action_key = f"{action.kind}:#{action.index}"
+        else:
+            action_key = f"{action.kind}:{action.direction or action.key}"
         if action_key == _last_action_key:
             _repeat_count += 1
         else:
@@ -776,7 +845,9 @@ def run_llm_agent(
                 history.append(hint)
                 time.sleep(loop.poll_interval)
                 continue
-            wait_for_change(executor, image, timeout=loop.transition_timeout, threshold=loop.transition_threshold)
+            wait_for_change(
+                executor, image, timeout=min(loop.transition_timeout, 2.0), threshold=loop.transition_threshold
+            )
             history.append(f"{desc} -> 已执行（{action.reason}）")
             no_change = 0
             time.sleep(loop.after_click_delay)
@@ -786,7 +857,12 @@ def run_llm_agent(
         # 解析执行参数 + 安全 + RiskGate（与 hybrid 一致）
         point: Optional[tuple[int, int]] = None
         target_text = ""
-        if action.uses_index:
+        # 若多模态 LLM 同时给了 point 与 index，且 index 指向匿名 [控件]，优先信视觉 point
+        use_index = action.uses_index
+        if use_index and action.point is not None and action.index is not None:
+            if 0 <= action.index < len(obs.elements) and (obs.elements[action.index].text or "").strip() in ("", "[控件]"):
+                use_index = False
+        if use_index:
             try:
                 target = validate_action(action, obs.elements, profile.forbidden_markers)
             except SafetyError as e:
@@ -842,7 +918,7 @@ def run_llm_agent(
             time.sleep(1.5)  # 等搜索结果加载
 
         changed = None if action.is_nav_gesture else wait_for_change(
-            executor, image, timeout=loop.transition_timeout, threshold=loop.transition_threshold
+            executor, image, timeout=loop.transition_timeout, threshold=loop.transition_threshold, focus_point=point
         )
         chg = "变化" if (action.is_nav_gesture or changed is not None) else "无变化"
         history.append(f"{desc} {target_text} -> {chg}（{action.reason}）")

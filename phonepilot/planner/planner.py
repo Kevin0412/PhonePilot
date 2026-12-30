@@ -157,8 +157,17 @@ class Planner:
         )
         return self.make_plan(task, screen_hint=hint)
 
-    # ---- 运行期文本决策 ---- #
-    def decide(self, obs: Observation, plan: Plan, step: Step, step_idx: int, *, mode: str = "fast") -> Action:
+    # ---- 运行期文本/多模态决策 ---- #
+    def decide(
+        self,
+        obs: Observation,
+        plan: Plan,
+        step: Step,
+        step_idx: int,
+        *,
+        mode: str = "fast",
+        image: Any = None,
+    ) -> Action:
         opts = self.fast if mode == "fast" else self.rich
         builder = context.build_user_fast if mode == "fast" else context.build_user_rich
         user = builder(plan, step, step_idx, obs)
@@ -169,6 +178,7 @@ class Planner:
                 thinking=bool(opts["thinking"]),
                 max_tokens=int(opts["max_tokens"]),
                 temperature=float(opts["temperature"]),
+                image=image if mode == "rich" else None,
             )
         except Exception as exc:  # noqa: BLE001 - 降级为 wait，不中断主循环
             log.warning("LLM decide(%s) 失败：%s", mode, exc)

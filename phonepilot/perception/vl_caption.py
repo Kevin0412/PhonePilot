@@ -27,15 +27,31 @@ def caption_controls(
     image: Any,
     elements: list[ScreenElement],
     *,
-    base_url: str = "https://token-plan-cn.xiaomimimo.com/v1",
-    model: str = "mimo-v2.5",
-    env_key: str = "MIMO_API_KEY",
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    env_key: Optional[str] = None,
     timeout: float = 20.0,
     max_long_side: int = 960,
 ) -> list[ScreenElement]:
-    """给无标签控件加 VL 语义标签，返回更新后的完整元素列表（原地替换）。"""
+    """给无标签控件加 VL 语义标签，返回更新后的完整元素列表（原地替换）。
+
+    未显式指定端点时优先选用 DeepSeek-Flash（快、低成本），否则回退 MiMo。
+    """
     import cv2
     import numpy as np
+
+    if env_key is None:
+        if os.environ.get("DEEPSEEK_API_KEY"):
+            env_key = "DEEPSEEK_API_KEY"
+            base_url = base_url or "https://api.deepseek.com"
+            model = model or "deepseek-flash"
+        else:
+            env_key = "MIMO_API_KEY"
+            base_url = base_url or "https://token-plan-cn.xiaomimimo.com/v1"
+            model = model or "mimo-v2.5"
+    else:
+        base_url = base_url or "https://token-plan-cn.xiaomimimo.com/v1"
+        model = model or "mimo-v2.5"
 
     h_img, w_img = image.shape[:2]
     min_area = w_img * h_img * 0.0005  # 太小的框跳过（状态栏图标等）
@@ -68,17 +84,21 @@ def caption_controls(
     from ..planner.llm_base import http_post_json
 
     try:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": _PROMPT},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ]}],
+            "max_tokens": 300,
+        }
+        if "deepseek" in (model or "").lower():
+            payload["thinking"] = {"type": "disabled"}
+            payload["response_format"] = {"type": "json_object"}
         resp = http_post_json(
             base_url, "/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            payload={
-                "model": model,
-                "messages": [{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    {"type": "text", "text": _PROMPT},
-                ]}],
-                "max_tokens": 300,
-            },
+            payload=payload,
             timeout=timeout,
         )
     except Exception as exc:

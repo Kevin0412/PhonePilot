@@ -11,11 +11,11 @@ DeepSeek 因有专属字段(json_object/thinking)单独保留 DeepSeekClient。
 from __future__ import annotations
 
 import os
-from typing import Optional
+import time
+from typing import Any, Optional
 
-from typing import Any
-
-from .llm_base import LLMClient, extract_json, http_post_json
+from .llm_base import LLMClient, encode_image_jpeg_b64, extract_json, http_post_json
+from .usage import UsageTracker
 
 # provider -> (base_url, default_model, env_key)
 TEXT_PRESETS: dict[str, tuple[str, str, str]] = {
@@ -46,8 +46,9 @@ class OpenAICompatClient(LLMClient):
         self.api_key = api_key or (os.environ.get(resolved_env) if resolved_env else None)
         self.timeout = timeout
         self.json_mode = json_mode
-        # MiMo-v2.5 是多模态的——act 时附截图作为视觉上下文（LLM 仍通过 index 选元素，不直接输出坐标）
-        self.multimodal = provider == "mimo"
+        # MiMo-v2.5 / Qwen 多模态（含本地 qwen4-35b-mtp）支持附截图作为视觉上下文
+        self.multimodal = provider in ("mimo", "qwen") or "vl" in (self.model or "").lower() or "qwen4" in (self.model or "").lower()
+        self.usage_tracker = UsageTracker()
         if not self.base_url:
             raise RuntimeError(f"OpenAI 兼容 provider={provider} 缺少 base_url（配置 llm.openai.base_url）")
         if not self.model:
@@ -65,18 +66,13 @@ class OpenAICompatClient(LLMClient):
         temperature: float = 0.0,
         image: Any = None,
     ) -> dict:
-        # 多模态：文字元素列表（间接路径）+ 截图（视觉上下文），LLM 仍通过 index 选元素
-        if image is not None and self.multimodal:
-            import base64
-            import cv2
-
-            scale = 960 / max(image.shape[:2])
-            small = cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)))
-            _, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            b64 = base64.b64encode(buf).decode()
+        # 多模态：文字元素列表 + 截图（视觉上下文）
+        has_image = image is not None and self.multimodal
+        if has_image:
+            b64 = encode_image_jpeg_b64(image, max_long_side=960, quality=70)
             user_content = [
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                 {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
             ]
         else:
             user_content = user
@@ -92,11 +88,20 @@ class OpenAICompatClient(LLMClient):
             "stream": False,
         }
         if not thinking:
-            payload["thinking"] = {"type": "disabled"}
+            if "qwen" in (self.model or "").lower():
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            else:
+                payload["thinking"] = {"type": "disabled"}
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.api_key}"}
+        t0 = time.monotonic()
         resp = http_post_json(self.base_url, "/chat/completions", headers, payload, self.timeout)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        if self.usage_tracker is not None:
+            self.usage_tracker.record_response(
+                resp, fallback_model=self.model, has_image=has_image, elapsed_ms=elapsed_ms
+            )
         msg = resp["choices"][0]["message"]
         content = msg.get("content")
         if isinstance(content, list):  # 个别实现返回内容块列表

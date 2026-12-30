@@ -116,7 +116,15 @@ def build_llm(cfg: dict, *, mock_plan: dict | None = None):
         from .planner.llm_deepseek import DeepSeekClient
 
         ds = cfg["llm"]["deepseek"]
-        return DeepSeekClient(model=ds["model"], base_url=ds["base_url"], timeout=ds["timeout"], env_key=ds.get("env_key"))
+        return DeepSeekClient(
+            model=ds["model"],
+            base_url=ds["base_url"],
+            timeout=ds["timeout"],
+            env_key=ds.get("env_key"),
+            multimodal=ds.get("multimodal", True),
+            image_max_side=ds.get("image_max_side", 768),
+            image_detail=ds.get("image_detail", "high"),
+        )
     if kind == "claude":
         from .planner.llm_claude import ClaudeClient
 
@@ -225,6 +233,8 @@ def cmd_run(args, cfg: dict) -> int:
     icons, ui_detect, with_cv, with_ui = build_perception_extras(cfg, executor)
     llm = build_llm(cfg, mock_plan=mock_plan)
     vision = build_vision(cfg)
+    if vision is not None and getattr(llm, "usage_tracker", None) is not None:
+        vision.usage_tracker = llm.usage_tracker
     confirm_fn = (lambda _p: "y") if cfg["risk"]["auto_confirm_all"] else None
     gate = build_gate(cfg, confirm_fn)
     planner = build_planner(cfg, llm, vision)
@@ -259,6 +269,21 @@ def cmd_run(args, cfg: dict) -> int:
             executor.close()  # 恢复输入法等
         except Exception:  # noqa: BLE001
             pass
+    tracker = getattr(llm, "usage_tracker", None)
+    if tracker is not None and tracker.calls:
+        log.info("%s", tracker.format_line())
+        if run_dir:
+            try:
+                (run_dir / "usage.json").write_text(
+                    json.dumps(
+                        {"summary": tracker.summary(), "calls": [c.to_dict() for c in tracker.calls]},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:  # noqa: BLE001
+                pass
     if run_dir:
         log.info("运行产物：%s", run_dir)
     return rc
@@ -292,6 +317,9 @@ def cmd_plan(args, cfg: dict) -> int:
         log.error("规划失败：%s", exc)
         return 1
     print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
+    tracker = getattr(llm, "usage_tracker", None)
+    if tracker is not None and tracker.calls:
+        log.info("%s", tracker.format_line())
     return 0
 
 

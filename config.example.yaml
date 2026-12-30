@@ -30,10 +30,13 @@ llm:
     max_tokens: 512
     temperature: 0.0
   deepseek:
-    model: deepseek-v4-flash    # deepseek-v4-flash | deepseek-v4-pro（deepseek-chat/reasoner 将于 2026-07-24 弃用）
+    model: deepseek-flash       # deepseek-flash 原生多模态（~500ms），兼容 deepseek-v4-flash
     base_url: https://api.deepseek.com
-    timeout: 8.0
+    timeout: 30.0
     env_key: null               # 默认读 DEEPSEEK_API_KEY
+    multimodal: true            # 自动附缩放 JPEG 截图看懂无文字图标与界面状态
+    image_max_side: 768
+    image_detail: high
   claude:
     model: claude-sonnet-4-5
     base_url: https://api.anthropic.com   # 联调可指向 https://api.deepseek.com/anthropic
