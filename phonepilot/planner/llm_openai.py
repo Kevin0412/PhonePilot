@@ -23,7 +23,16 @@ TEXT_PRESETS: dict[str, tuple[str, str, str]] = {
     "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "DASHSCOPE_API_KEY"),
     "kimi": ("https://api.moonshot.cn/v1", "moonshot-v1-8k", "MOONSHOT_API_KEY"),
     "glm": ("https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", "GLM_API_KEY"),
+    "local": ("http://127.0.0.1:11434/v1", "qwen2.5vl:3b", ""),
 }
+
+
+def _is_local_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return any(
+        u.startswith(p)
+        for p in ("http://127.0.0.1", "http://localhost", "http://[::1]", "http://192.168.", "http://10.")
+    )
 
 
 class OpenAICompatClient(LLMClient):
@@ -37,6 +46,9 @@ class OpenAICompatClient(LLMClient):
         env_key: Optional[str] = None,
         timeout: float = 30.0,
         json_mode: bool = False,
+        multimodal: Optional[bool] = None,
+        image_max_side: int = 768,
+        image_detail: str = "high",
     ) -> None:
         pu, pm, pe = TEXT_PRESETS.get(provider, (None, "", ""))
         self.provider = provider
@@ -44,10 +56,19 @@ class OpenAICompatClient(LLMClient):
         self.model = model or pm
         resolved_env = env_key or pe
         self.api_key = api_key or (os.environ.get(resolved_env) if resolved_env else None)
+        if not self.api_key and (provider == "local" or _is_local_url(self.base_url or "")):
+            self.api_key = "local"
         self.timeout = timeout
         self.json_mode = json_mode
-        # MiMo-v2.5 / Qwen 多模态（含本地 qwen4-35b-mtp）支持附截图作为视觉上下文
-        self.multimodal = provider in ("mimo", "qwen") or "vl" in (self.model or "").lower() or "qwen4" in (self.model or "").lower()
+        self.image_max_side = int(image_max_side)
+        self.image_detail = str(image_detail or "high")
+        # MiMo-v2.5 / Qwen / UI-TARS / MiniCPM-V / 本地 VLM 端点默认支持附截图
+        mlow = (self.model or "").lower()
+        auto_mm = (
+            provider in ("mimo", "qwen", "local")
+            or any(k in mlow for k in ("vl", "vision", "ui-tars", "uitars", "minicpm", "qwen4", "llava", "gemma3"))
+        )
+        self.multimodal = auto_mm if multimodal is None else bool(multimodal)
         self.usage_tracker = UsageTracker()
         if not self.base_url:
             raise RuntimeError(f"OpenAI 兼容 provider={provider} 缺少 base_url（配置 llm.openai.base_url）")
@@ -69,10 +90,13 @@ class OpenAICompatClient(LLMClient):
         # 多模态：文字元素列表 + 截图（视觉上下文）
         has_image = image is not None and self.multimodal
         if has_image:
-            b64 = encode_image_jpeg_b64(image, max_long_side=960, quality=70)
+            b64 = encode_image_jpeg_b64(image, max_long_side=self.image_max_side, quality=75)
             user_content = [
                 {"type": "text", "text": user},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": self.image_detail},
+                },
             ]
         else:
             user_content = user

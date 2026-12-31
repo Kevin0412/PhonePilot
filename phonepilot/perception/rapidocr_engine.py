@@ -40,8 +40,19 @@ class RapidOcrEngine(OcrEngine):
             ) from exc
         # 高核 CPU 上 ONNX 默认开满线程会严重争抢（实测 32 核下 1267ms vs 4 线程 296ms）
         threads = num_threads if num_threads is not None else min(4, max(1, os.cpu_count() or 4))
+        cuda_ok = False
+        if use_cuda:
+            try:
+                import onnxruntime as ort  # type: ignore
+
+                cuda_ok = "CUDAExecutionProvider" in ort.get_available_providers()
+            except Exception:  # pragma: no cover
+                cuda_ok = False
+        kwargs: dict[str, Any] = {"intra_op_num_threads": threads, "inter_op_num_threads": 1}
+        if cuda_ok:
+            kwargs.update({"det_use_cuda": True, "cls_use_cuda": True, "rec_use_cuda": True})
         try:
-            self._engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+            self._engine = RapidOCR(**kwargs)
         except TypeError:
             self._engine = RapidOCR()
 

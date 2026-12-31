@@ -55,6 +55,7 @@ class AdbExecutor(Executor):
         self._use_adbkb: Optional[bool] = None  # 懒检测 ADBKeyboard（中文输入）
         self._orig_ime: Optional[str] = None     # 切换前的输入法，close() 时恢复
         self._orig_show_ime: Optional[str] = None  # show_ime_with_hard_keyboard 原值
+        self._keep_adbkb: bool = False  # 批量输入模式：保持 ADBKeyboard 不反复切换，close() 时统一恢复
         self._app_cache: Optional[dict[str, str]] = None  # 包名→app名 缓存
         self._ui_dump_cooldown: dict[str, float] = {}     # 动态页面(秒表/相机) ui_dump 超时熔断
         self._last_foreground: str = ""
@@ -129,19 +130,48 @@ class AdbExecutor(Executor):
         if self._has_adbkeyboard():
             self._ensure_adbkb()
 
-    def text(self, value: str) -> None:
+    def batch_input_mode(self):
+        """上下文管理器：批量输入期间保持 ADBKeyboard 常驻，避免每次 text() 切回系统键盘引发
+        8 次多余 ADB 往返与软键盘乱弹遮挡发送键；退出上下文时自动恢复用户原输入法。"""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _cm():
+            prev = self._keep_adbkb
+            self._keep_adbkb = True
+            try:
+                if self._has_adbkeyboard():
+                    self._ensure_adbkb()
+                yield self
+            finally:
+                self._keep_adbkb = prev
+                if not self._keep_adbkb:
+                    self._restore_ime()
+
+        return _cm()
+
+    def clear_text(self) -> None:
+        """通过 ADBKeyboard 清空当前聚焦输入框的文本。"""
+        if self._has_adbkeyboard():
+            self._ensure_adbkb()
+            self._run("shell", "am broadcast -a ADB_CLEAR_TEXT", timeout=5)
+            time.sleep(0.2)
+
+    def text(self, value: str, *, clear: bool = True) -> None:
         if not value:
             return
         # ADB 的 input text 只认 ASCII；中文用 ADBKeyboard 广播输入。
         if self._has_adbkeyboard():
             self._ensure_adbkb()
-            # 先清空已有内容（搜索框可能有旧文字残留），再输入新内容
-            self._run("shell", "am broadcast -a ADB_CLEAR_TEXT", timeout=5)
-            time.sleep(0.3)
+            if clear:
+                # 先清空已有内容（搜索框可能有旧文字残留），再输入新内容
+                self._run("shell", "am broadcast -a ADB_CLEAR_TEXT", timeout=5)
+                time.sleep(0.22)
             msg = value.replace("\\", "\\\\").replace("'", "'\\''")
             self._run("shell", f"am broadcast -a ADB_INPUT_TEXT --es msg '{msg}'", timeout=8)
-            # 输入完立刻恢复原输入法——不让 ADBKeyboard 停留影响用户手动操作
-            self._restore_ime()
+            # 非批量模式下输入完立刻恢复原输入法；批量模式留到退出上下文 / close() 时统一恢复
+            if not self._keep_adbkb:
+                self._restore_ime()
         else:
             self._shell("input", "text", _escape_text(value), timeout=8)
 
