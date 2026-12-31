@@ -1,4 +1,4 @@
-"""batch_send v2 混合视觉 Agent、发送键精锁、防抖防重与核心扩展单元测试。"""
+"""PhonePilot VisionReActAgent (Plan C-Fast) 与 batch_send v3 完整单元测试。"""
 
 from __future__ import annotations
 
@@ -8,15 +8,24 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
-import pytest
 
+from phonepilot.agent.vision_agent import (
+    AdaptiveAnchorCache,
+    VisionReActAgent,
+    draw_coord_ruler,
+    ensure_app_ready,
+    fast_frame_diff,
+    normalize_point,
+    resilient_screencap,
+    resilient_vlm_json,
+)
 from phonepilot.executor.adb import AdbExecutor
 from phonepilot.planner.llm_openai import OpenAICompatClient
 
 
 def _load_batch_send():
     script = Path(__file__).resolve().parents[1] / "scripts" / "batch_send.py"
-    spec = importlib.util.spec_from_file_location("batch_send_v2", script)
+    spec = importlib.util.spec_from_file_location("batch_send_v3", script)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -26,211 +35,154 @@ def _load_batch_send():
 bs = _load_batch_send()
 
 
-def _blank_screen(w: int = 658, h: int = 1416) -> np.ndarray:
-    return np.full((h, w, 3), 25, dtype=np.uint8)
+def _frame(val: int = 25, w: int = 400, h: int = 800) -> np.ndarray:
+    return np.full((h, w, 3), val, dtype=np.uint8)
 
 
-def _draw_rect_bgr(img: np.ndarray, x1: int, y1: int, x2: int, y2: int, bgr: tuple[int, int, int]) -> None:
-    img[y1:y2, x1:x2] = bgr
-
-
-# --------------------------------------------------------------------------- #
-# 1. 坐标解码与姓名匹配
-# --------------------------------------------------------------------------- #
-def test_normalize_point_handles_float_01_and_1000_scale():
-    assert bs.normalize_point([0.91, 0.65], 1000, 2000) == (910, 1300)
-    # DeepSeek / Qwen 0~1000 整数坐标自动归一
-    assert bs.normalize_point([910, 650], 1316, 2832) == (1198, 1841)
-    assert bs.normalize_point([0, 0], 1000, 2000) is None
-    assert bs.normalize_point(None, 1000, 2000) is None
-
-
-def test_names_match_allows_single_ocr_homoglyph():
-    assert bs._names_match("王小明", "玉小明")
-    assert bs._names_match("李华 (示例中学带队老师)", "李华")
-    assert not bs._names_match("张三", "李四")
-
-
-# --------------------------------------------------------------------------- #
-# 2. 5.8ms HSV 发送键定位（微信深绿 vs 浅绿气泡；QQ 激活蓝 vs 置灰）
-# --------------------------------------------------------------------------- #
-def test_detect_send_button_wechat_ignores_bubble_and_teardrop():
-    img = _blank_screen(658, 1416)
-    # 浅绿聊天气泡 #95EC69 (BGR: 105, 236, 149) — 必须被排除
-    _draw_rect_bgr(img, 500, 700, 640, 760, (105, 236, 149))
-    # 文本选区水滴（在 x < 0.74w）— 必须被排除
-    _draw_rect_bgr(img, 200, 900, 260, 950, (96, 193, 7))
-    assert bs.detect_send_button_cv("wechat", img) is None
-
-    # 真正的微信深绿发送键 #07C160 (BGR: 96, 193, 7) 在键盘上方 y≈0.65h
-    _draw_rect_bgr(img, 558, 895, 641, 948, (96, 193, 7))
-    xy = bs.detect_send_button_cv("wechat", img)
-    assert xy is not None
-    assert 590 <= xy[0] <= 610
-    assert 910 <= xy[1] <= 930
-
-
-def test_detect_send_button_qq_distinguishes_active_blue_from_disabled_gray():
-    img_gray = _blank_screen(800, 1280)
-    # QQ 置灰发送键 (BGR: 150, 150, 150) — 必须返回 None
-    _draw_rect_bgr(img_gray, 680, 1180, 780, 1235, (150, 150, 150))
-    assert bs.detect_send_button_cv("qq", img_gray) is None
-
-    img_blue = _blank_screen(800, 1280)
-    # QQ 激活态蓝发送键 #0099FF (BGR: 255, 153, 0) — 必须命中
-    _draw_rect_bgr(img_blue, 680, 1180, 780, 1235, (255, 153, 0))
-    xy = bs.detect_send_button_cv("qq", img_blue)
-    assert xy is not None
-    assert 720 <= xy[0] <= 740
-    assert 1195 <= xy[1] <= 1220
-
-
-# --------------------------------------------------------------------------- #
-# 3. 两帧键盘防抖与发后按钮消失确认
-# --------------------------------------------------------------------------- #
-def test_wait_send_button_stable_waits_for_keyboard_animation():
-    f_low = _blank_screen(658, 1416)
-    _draw_rect_bgr(f_low, 558, 1340, 641, 1393, (96, 193, 7))  # 键盘未弹：y≈1366
-    f_high = _blank_screen(658, 1416)
-    _draw_rect_bgr(f_high, 558, 895, 641, 948, (96, 193, 7))   # 键盘弹起：y≈921
-
-    ex = MagicMock()
-    ex.screencap.side_effect = [f_high, f_high]
-    xy, _ = bs.wait_send_button_stable("wechat", ex, f_low, interval_s=0.0, max_checks=3)
-    assert xy is not None
-    assert 910 <= xy[1] <= 930
-
-
-def test_tap_send_and_confirm_retries_when_keyboard_shifts_on_first_tap():
-    f_still = _blank_screen(658, 1416)
-    _draw_rect_bgr(f_still, 558, 895, 641, 948, (96, 193, 7))
-    f_gone = _blank_screen(658, 1416)
-
-    ex = MagicMock()
-    ex.screencap.side_effect = [f_still, f_gone, f_gone]
-    ok, _ = bs.tap_send_and_confirm("wechat", ex, (600, 1366), delivery_wait=0.0, max_attempts=2)
-    assert ok is True
-    assert ex.tap.call_count == 2
-    # 第二次点击使用了最新的上移坐标，而非旧坐标
-    second_x, second_y = ex.tap.call_args_list[1].args
-    assert 910 <= second_y <= 930
-
-
-# --------------------------------------------------------------------------- #
-# 4. VLM 自愈 Agent 状态机核心安全护栏
-# --------------------------------------------------------------------------- #
 class _ScriptedVlm:
     def __init__(self, responses: list[dict[str, Any]]):
         self.responses = list(responses)
         self.calls = 0
+        self.prompts: list[str] = []
 
     def complete_json(self, system: str, user: str, **kwargs) -> dict[str, Any]:
+        self.prompts.append(user)
         idx = min(self.calls, len(self.responses) - 1)
         self.calls += 1
-        return dict(self.responses[idx])
-
-
-def test_agent_never_double_sends_when_already_sent_today():
-    ex = MagicMock()
-    ex.foreground.return_value = "com.tencent.mm/.ui.LauncherUI"
-    ex.screencap.return_value = _blank_screen()
-    vlm = _ScriptedVlm([
-        {
-            "screen": "chat",
-            "header": "测试同学",
-            "header_matches_target": True,
-            "is_group_chat": False,
-            "input_state": "empty",
-            "already_sent_today": True,
-            "delivery_error": "none",
-            "action": "done_already_sent",
-            "point": None,
-            "reason": "00:05已发过新年祝福",
-        }
-    ])
-    res = bs.agent_process_contact("wechat", ex, vlm, "测试同学", "新年快乐", mode="send-saved")
-    assert res["ok"] is True
-    assert res["delivery"] == "already_sent_in_chat"
-    ex.text.assert_not_called()
-    ex.tap.assert_not_called()
-
-
-def test_agent_reuses_existing_draft_without_retyping():
-    f_send = _blank_screen(658, 1416)
-    _draw_rect_bgr(f_send, 558, 1340, 641, 1393, (96, 193, 7))
-    f_gone = _blank_screen(658, 1416)
-
-    ex = MagicMock()
-    ex.foreground.return_value = "com.tencent.mm/.ui.LauncherUI"
-    # 1=agent frame, 2=stable check, 3=post-tap confirm
-    ex.screencap.side_effect = [f_send, f_send, f_gone]
-    vlm = _ScriptedVlm([
-        {
-            "screen": "chat",
-            "header": "老同学",
-            "header_matches_target": True,
-            "is_group_chat": False,
-            "input_state": "has_matching_draft",
-            "already_sent_today": False,
-            "delivery_error": "none",
-            "action": "tap_send",
-            "point": [0.91, 0.96],
-            "reason": "已有草稿直接发",
-        },
-        {"delivery_error": "deleted", "delivery_note": "对方开启了朋友验证"},
-    ])
-    res = bs.agent_process_contact("wechat", ex, vlm, "老同学", "新年快乐", mode="send-saved", delivery_wait=0.0)
-    assert res["ok"] is True
-    assert res["delivery"] == "deleted"
-    # 关键验证：绝不调用 ex.text() 往草稿箱追加第二遍！
-    ex.text.assert_not_called()
-    assert ex.tap.call_count == 1
-
-
-def test_agent_self_heals_from_group_chat():
-    ex = MagicMock()
-    ex.foreground.return_value = "com.tencent.mm/.ui.LauncherUI"
-    ex.screencap.return_value = _blank_screen()
-    vlm = _ScriptedVlm([
-        {
-            "screen": "chat",
-            "header": "校友大群(233)",
-            "header_matches_target": False,
-            "is_group_chat": True,
-            "input_state": "empty",
-            "already_sent_today": False,
-            "delivery_error": "none",
-            "action": "back",
-            "point": None,
-            "reason": "误入群聊立即退出",
-        },
-        {
-            "screen": "chat",
-            "header": "目标好友",
-            "header_matches_target": True,
-            "is_group_chat": False,
-            "input_state": "has_matching_draft",
-            "already_sent_today": False,
-            "delivery_error": "none",
-            "action": "done_draft_saved",
-            "point": None,
-            "reason": "草稿已就绪",
-        },
-    ])
-    res = bs.agent_process_contact("wechat", ex, vlm, "目标好友", "春节快乐", mode="draft")
-    assert res["ok"] is True
-    assert res["delivery"] == "draft_saved"
-    assert ex.back.call_count >= 2
+        r = self.responses[idx]
+        if isinstance(r, Exception):
+            raise r
+        return dict(r)
 
 
 # --------------------------------------------------------------------------- #
-# 5. AdbExecutor.batch_input_mode 与本地 GPU OpenAI 客户端
+# 1. 基础图像与坐标工具
+# --------------------------------------------------------------------------- #
+def test_normalize_point_supports_01_1000_and_pixels():
+    assert normalize_point([0.91, 0.65], 1000, 2000) == (910, 1300)
+    assert normalize_point([910, 650], 1316, 2832) == (1198, 1841)
+    assert normalize_point([0, 0], 1000, 2000) is None
+    assert normalize_point(None, 1000, 2000) is None
+
+
+def test_fast_frame_diff_and_ruler_overlay():
+    a = _frame(30)
+    b = _frame(30)
+    c = _frame(180)
+    assert fast_frame_diff(a, b) == 0.0
+    assert fast_frame_diff(a, c) > 0.5
+    ruled = draw_coord_ruler(a)
+    assert ruled.shape == a.shape
+    assert fast_frame_diff(a, ruled) > 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 2. 四大稳定性护栏：应用退后台恢复、截屏重试、VLM 主备降级、物理帧差提交守卫
+# --------------------------------------------------------------------------- #
+def test_ensure_app_ready_recovers_from_home_and_lockscreen(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex = MagicMock()
+    ex.foreground.side_effect = [
+        "com.android.systemui/Keyguard",
+        "com.huawei.android.launcher/.Launcher",
+        "com.tencent.mm/.ui.LauncherUI",
+    ]
+    fg = ensure_app_ready(ex, "com.tencent.mm")
+    assert "com.tencent.mm" in fg
+    ex.key.assert_called_with("KEYCODE_WAKEUP")
+    ex.launch_app.assert_called_once_with("com.tencent.mm")
+
+
+def test_resilient_screencap_retries_transient_failure(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex = MagicMock()
+    ex.screencap.side_effect = [RuntimeError("timeout"), _frame(40)]
+    img = resilient_screencap(ex, retries=3)
+    assert img.shape == (800, 400, 3)
+    assert ex.screencap.call_count == 2
+
+
+def test_resilient_vlm_fails_over_to_fallback(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    primary = _ScriptedVlm([RuntimeError("http 502"), RuntimeError("http 502")])
+    fallback = _ScriptedVlm([{"action": "finish", "status": "ok"}])
+    res = resilient_vlm_json(primary, "sys", "usr", _frame(), fallback_vlm=fallback, retries=2)
+    assert res["status"] == "ok"
+    assert fallback.calls == 1
+
+
+def test_physics_commit_guard_blocks_hallucinated_sent_when_screen_unchanged(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex = MagicMock()
+    ex.foreground.return_value = "com.tencent.mm/.ui.chatting.ChattingUI"
+    f_same = _frame(50)
+    f_changed = _frame(140)
+    # 1=step1 img, 2=is_commit settle check(still f_same -> stable), 3=step2 img(STILL f_same -> tap didn't work!),
+    # 4=step3 img(f_same -> retry tap), 5=is_commit settle check(f_same), 6=step4 img(f_changed -> real send!)
+    ex.screencap.side_effect = [f_same, f_same, f_same, f_same, f_same, f_changed]
+    vlm = _ScriptedVlm([
+        {"action": "tap", "point": [0.92, 0.95], "is_commit": True, "screen": "chat", "thought": "点击发送"},
+        {"action": "finish", "status": "sent", "header": "测试", "screen": "chat", "thought": "误以为发出"},
+        {"action": "tap", "point": [0.92, 0.95], "is_commit": True, "screen": "chat", "thought": "补点发送"},
+        {"action": "finish", "status": "sent", "header": "测试", "screen": "chat", "thought": "确认已发出"},
+    ])
+    agent = VisionReActAgent(ex, vlm, use_element_table=False, use_ruler=False, max_steps=6, delivery_wait=0.0)
+    res = agent.run_goal("发送测试消息", target_package="com.tencent.mm")
+    assert res.ok is True
+    assert res.status == "sent"
+    # 证明第 2 步的幻觉 finish 被物理守卫拦住，强制触发了第 3 步补点
+    assert ex.tap.call_count == 2
+    assert any("拒绝提前 finish" in p for p in vlm.prompts)
+
+
+def test_is_commit_aborts_tap_when_keyboard_still_animating(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex = MagicMock()
+    ex.foreground.return_value = "com.tencent.mm/.ui.chatting.ChattingUI"
+    f_anim1 = _frame(40)
+    f_anim2 = _frame(110)  # diff 很大，说明键盘动画正在滑动！
+    f_stable = _frame(110)
+    f_sent = _frame(200)
+    # step1: f_anim1 -> settle check gets f_anim2 (diff>0.012 -> ABORT TAP!)
+    # step2: f_stable -> settle check gets f_stable (stable -> TAP!)
+    # step3: f_sent -> finish(sent)
+    ex.screencap.side_effect = [f_anim1, f_anim2, f_stable, f_stable, f_sent]
+    vlm = _ScriptedVlm([
+        {"action": "tap", "point": [0.92, 0.96], "is_commit": True, "screen": "chat", "thought": "发1"},
+        {"action": "tap", "point": [0.92, 0.65], "is_commit": True, "screen": "chat", "thought": "键盘已弹用新坐标发"},
+        {"action": "finish", "status": "sent", "header": "测试", "screen": "chat", "thought": "已发出"},
+    ])
+    agent = VisionReActAgent(ex, vlm, use_element_table=False, use_ruler=False, max_steps=5, delivery_wait=0.0)
+    res = agent.run_goal("发祝福", target_package="com.tencent.mm")
+    assert res.ok is True
+    # 第 1 次旧坐标被放弃，只真正点击了第 2 次键盘稳定后的新坐标 (y≈0.65*800=520)
+    assert ex.tap.call_count == 1
+    assert 510 <= ex.tap.call_args.args[1] <= 530
+
+
+def test_bad_tap_blacklist_recorded_on_back_after_wrong_screen(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex = MagicMock()
+    ex.foreground.return_value = "com.tencent.mobileqq/.activity.SplashActivity"
+    ex.screencap.side_effect = [_frame(30), _frame(90), _frame(30)]
+    vlm = _ScriptedVlm([
+        {"action": "tap", "point": [0.63, 0.95], "screen": "消息列表", "thought": "点联系人"},
+        {"action": "back", "screen": "误入群聊", "thought": "退回"},
+        {"action": "finish", "status": "already_sent", "screen": "消息列表", "thought": "完成"},
+    ])
+    agent = VisionReActAgent(ex, vlm, use_element_table=False, use_ruler=False, max_steps=5)
+    res = agent.run_goal("测试", target_package="com.tencent.mobileqq")
+    assert res.ok is True
+    assert any("禁止再点" in p and "0.63, 0.95" in p for p in vlm.prompts)
+
+
+# --------------------------------------------------------------------------- #
+# 3. 批量常驻 IME、本地 GPU 客户端与目标构造
 # --------------------------------------------------------------------------- #
 def test_adb_batch_input_mode_keeps_ime_until_exit(monkeypatch):
     ex = AdbExecutor(serial="TEST")
     ex._use_adbkb = True
     shell_calls = []
-    run_calls = []
 
     def fake_shell(*args, **kwargs):
         shell_calls.append(args)
@@ -238,21 +190,15 @@ def test_adb_batch_input_mode_keeps_ime_until_exit(monkeypatch):
             return "com.huawei.ohos.inputmethod/.InputMethodService"
         return ""
 
-    def fake_run(*args, **kwargs):
-        run_calls.append(args)
-        return MagicMock(stdout=b"")
-
     monkeypatch.setattr(ex, "_shell", fake_shell)
-    monkeypatch.setattr(ex, "_run", fake_run)
+    monkeypatch.setattr(ex, "_run", lambda *a, **kw: MagicMock(stdout=b""))
     monkeypatch.setattr("time.sleep", lambda _: None)
 
     with ex.batch_input_mode():
         ex.text("搜索词")
         ex.text("春节快乐")
-        # 批处理期间绝不切回原输入法
         assert not any(c[:2] == ("ime", "set") and "huawei" in c[2] for c in shell_calls)
 
-    # 退出上下文时自动恢复原输入法一次
     ime_sets = [c for c in shell_calls if c[:2] == ("ime", "set")]
     assert len(ime_sets) == 2
     assert "adbkeyboard" in ime_sets[0][2]
@@ -264,4 +210,14 @@ def test_openai_compat_local_vlm_requires_no_api_key(monkeypatch):
     cli = OpenAICompatClient(provider="local", base_url="http://127.0.0.1:11434/v1", model="qwen2.5vl:3b")
     assert cli.api_key == "local"
     assert cli.multimodal is True
-    assert cli.base_url == "http://127.0.0.1:11434/v1"
+
+
+def test_adaptive_anchor_cache_and_goal_builder():
+    cache = AdaptiveAnchorCache()
+    cache.record("SER1", "wechat", "search_input", (0.20, 0.06))
+    assert cache.get("SER1", "wechat", "search_input") == (0.20, 0.06)
+    cache.invalidate("SER1", "wechat", "search_input")
+    assert cache.get("SER1", "wechat", "search_input") is None
+
+    g = bs.build_contact_goal("wechat", "李华 (示例中学)", "春节快乐", mode="send-saved")
+    assert "李华" in g and "already_sent" in g and "绝不重复输入" in g

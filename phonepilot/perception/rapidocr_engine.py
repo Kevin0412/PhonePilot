@@ -20,6 +20,8 @@ class RapidOcrEngine(OcrEngine):
         *,
         min_score: float = 0.55,
         use_cuda: bool = False,
+        use_dml: bool = True,
+        use_cls: bool = False,
         num_threads: int | None = None,
         primary_hsv_low: tuple[int, int, int] = (150, 55, 145),
         primary_hsv_high: tuple[int, int, int] = (179, 255, 255),
@@ -41,16 +43,24 @@ class RapidOcrEngine(OcrEngine):
         # 高核 CPU 上 ONNX 默认开满线程会严重争抢（实测 32 核下 1267ms vs 4 线程 296ms）
         threads = num_threads if num_threads is not None else min(4, max(1, os.cpu_count() or 4))
         cuda_ok = False
-        if use_cuda:
-            try:
-                import onnxruntime as ort  # type: ignore
+        dml_ok = False
+        try:
+            import onnxruntime as ort  # type: ignore
 
-                cuda_ok = "CUDAExecutionProvider" in ort.get_available_providers()
-            except Exception:  # pragma: no cover
-                cuda_ok = False
-        kwargs: dict[str, Any] = {"intra_op_num_threads": threads, "inter_op_num_threads": 1}
+            provs = ort.get_available_providers()
+            cuda_ok = bool(use_cuda and "CUDAExecutionProvider" in provs)
+            dml_ok = bool(use_dml and not cuda_ok and "DmlExecutionProvider" in provs)
+        except Exception:  # pragma: no cover
+            pass
+        kwargs: dict[str, Any] = {
+            "use_cls": bool(use_cls),
+            "intra_op_num_threads": threads,
+            "inter_op_num_threads": 1,
+        }
         if cuda_ok:
             kwargs.update({"det_use_cuda": True, "cls_use_cuda": True, "rec_use_cuda": True})
+        elif dml_ok:
+            kwargs.update({"det_use_dml": True, "cls_use_dml": True, "rec_use_dml": True})
         try:
             self._engine = RapidOCR(**kwargs)
         except TypeError:
